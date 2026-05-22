@@ -1,0 +1,33 @@
+# ── Sensitive ─────────────────────────────────────────────────────────────────
+config.py              # contains real PFX_PASSWORD – use config.example.py instead
+session.json           # browser session cookies
+pem/                   # private key / certificate files
+*.pfx                  # PFX certificate files
+*.pem                  # PEM key files
+
+# ── Python ─────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.so
+.Python
+venv/
+env/
+.venv/
+
+# ── Environment ─────────────────────────────────────────────────────────────────
+.env
+.env.local
+
+# ── Output / Build ──────────────────────────────────────────────────────────────
+output/
+dist/
+build/
+*.xlsx
+*.xlsm
+*.log
+
+# ── Browser ─────────────────────────────────────────────────────────────────────
+browser_profile/
+
+# ── macOS ───────────────────────────────────────────────────────────────────────
+.DS_Store
