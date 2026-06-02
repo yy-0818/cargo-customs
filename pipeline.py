@@ -33,15 +33,22 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
-OUTPUT_DIR  = SCRIPT_DIR / "output"
-BY_MONTH_DIR = OUTPUT_DIR / "by_month"
+BASE_OUTPUT_DIR = SCRIPT_DIR / "output"
+RUNS_DIR = BASE_OUTPUT_DIR / "runs"
+MASTER_DIR = BASE_OUTPUT_DIR / "master"
+MASTER_DECLARATIONS = MASTER_DIR / "declarations.xlsx"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Step 1 – Scrape
 # ══════════════════════════════════════════════════════════════════════════════
 
-def step_scrape(date_from: str = None, date_to: str = None, limit: int = None):
+def step_scrape(
+    run_dir: Path,
+    date_from: str = None,
+    date_to: str = None,
+    limit: int = None,
+):
     """Launch browser, authenticate with PFX, scrape declarations table."""
     log.info("=" * 60)
     log.info("STEP 1/4  SCRAPE")
@@ -60,14 +67,18 @@ def step_scrape(date_from: str = None, date_to: str = None, limit: int = None):
     dflt_to   = date_to   if date_to   else config.DATE_TO
     log.info("  Date range  : %s  →  %s", dflt_from, dflt_to)
     log.info("  Row limit   : %s", limit if limit else "ALL")
-    log.info("  Output dir  : %s", OUTPUT_DIR)
+    log.info("  Run dir     : %s", run_dir)
     log.info("  Cert exists : %s (%s)", Path(cert_pem).exists(), cert_pem)
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as p:
         from auth import login_with_pfx
         from scraper import scrape_declarations
+
+        # Force per-run output isolation for scraper.py.
+        config.OUTPUT_DIR = str(run_dir)
+        config.DOWNLOADS_DIR = str(run_dir / "downloads")
 
         browser_type = p.chromium
         log.info("  Browser    : Chromium (headless=%s)", config.HEADLESS)
@@ -90,24 +101,24 @@ def step_scrape(date_from: str = None, date_to: str = None, limit: int = None):
             raise
 
         log.info("  Declarations scraped: %d", len(df))
-        log.info("  Excel saved: %s", OUTPUT_DIR / "declarations.xlsx")
-        log.info("  Downloads  : %s/", OUTPUT_DIR / "downloads")
+        log.info("  Excel saved: %s", run_dir / "declarations.xlsx")
+        log.info("  Downloads  : %s/", run_dir / "downloads")
         context.close()
 
-    return OUTPUT_DIR / "declarations.xlsx"
+    return run_dir / "declarations.xlsx"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Step 2 – Dedup / Merge
 # ══════════════════════════════════════════════════════════════════════════════
 
-def step_dedup(new_excel: Path) -> Path:
+def step_dedup(new_excel: Path, run_dir: Path) -> Path:
     """
-    Load new_excel, merge with any existing declarations.xlsx in OUTPUT_DIR,
+    Load new_excel, merge with the persistent master declarations.xlsx,
     keeping the most recent data for each Declaration Number, and copying
-    any new PDFs into embedded_files/.
+    any new PDFs into this run's embedded_files/.
 
-    Returns the path to the merged file (still declarations.xlsx).
+    Returns the path to the merged run file (run_dir/declarations.xlsx).
     """
     log.info("=" * 60)
     log.info("STEP 2/4  DEDUPLICATE & MERGE")
@@ -116,13 +127,19 @@ def step_dedup(new_excel: Path) -> Path:
     sys.path.insert(0, str(SCRIPT_DIR))
     import pandas as pd
 
-    existing = OUTPUT_DIR / "declarations.xlsx"
-    if not existing.exists():
-        log.info("  No existing file found — using freshly scraped data.")
-        return new_excel
+    MASTER_DIR.mkdir(parents=True, exist_ok=True)
 
-    log.info("  Existing file : %s", existing)
-    log.info("  New file      : %s", new_excel)
+    run_merged = run_dir / "declarations.xlsx"
+    existing = MASTER_DECLARATIONS
+    if not existing.exists():
+        log.info("  No master file found — promoting this run as baseline.")
+        if new_excel != run_merged:
+            shutil.copy2(new_excel, run_merged)
+        shutil.copy2(new_excel, existing)
+        return run_merged
+
+    log.info("  Master file   : %s", existing)
+    log.info("  New run file  : %s", new_excel)
 
     df_new = pd.read_excel(new_excel)
     df_old = pd.read_excel(existing)
@@ -139,16 +156,18 @@ def step_dedup(new_excel: Path) -> Path:
     log.info("  Merged rows: %d  (old kept: %d, new: %d)",
              len(merged), len(old_only), len(df_new))
 
-    # Write merged result back
+    # Write merged result to both run output and master baseline.
+    merged.to_excel(run_merged, index=False, engine="openpyxl")
     merged.to_excel(existing, index=False, engine="openpyxl")
-    log.info("  Merged file saved: %s", existing)
+    log.info("  Merged run file saved  : %s", run_merged)
+    log.info("  Master file updated    : %s", existing)
 
-    # Copy new PDFs into embedded_files/
-    embedded_dir = OUTPUT_DIR / "embedded_files"
+    # Copy PDFs into this run's embedded_files/
+    embedded_dir = run_dir / "embedded_files"
     embedded_dir.mkdir(exist_ok=True)
 
     # Read the merged file's PDF columns to copy new files
-    df_merged = pd.read_excel(existing)
+    df_merged = pd.read_excel(run_merged)
     for col in ("CCD", "Invoice", "Single Account"):
         if col not in df_merged.columns:
             continue
@@ -160,14 +179,14 @@ def step_dedup(new_excel: Path) -> Path:
                     shutil.copy2(src, dst)
                     log.info("  Copied PDF: %s → %s", src.name, embedded_dir)
 
-    return existing
+    return run_merged
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Step 3 – Parse Invoices
 # ══════════════════════════════════════════════════════════════════════════════
 
-def step_parse(declarations_xlsx: Path):
+def step_parse(declarations_xlsx: Path, run_dir: Path):
     """Run build_shareable_excel.py --parse on the declarations file."""
     log.info("=" * 60)
     log.info("STEP 3/4  PARSE INVOICE PDFs")
@@ -187,7 +206,7 @@ def step_parse(declarations_xlsx: Path):
         log.info("  Date range (from config): %s → %s", date_from, date_to)
 
     # Build the output filename with the actual date range
-    parsed_out = OUTPUT_DIR / bse._dated_parsed_name_for(date_from, date_to)
+    parsed_out = run_dir / bse._dated_parsed_name_for(date_from, date_to)
 
     # Copy declarations.xlsx → date-suffixed parsed file
     if parsed_out.exists():
@@ -202,7 +221,7 @@ def step_parse(declarations_xlsx: Path):
     bse.ACTUAL_DATE_TO   = date_to
     bse.OUT_PARSED       = parsed_out
 
-    count = bse.parse_invoices_and_write(parsed_out, OUTPUT_DIR / "embedded_files")
+    count = bse.parse_invoices_and_write(parsed_out, run_dir / "embedded_files")
     log.info("  Parsed %d invoice lines → %s", count, parsed_out)
     return parsed_out
 
@@ -232,7 +251,11 @@ def _month_bucket(date_str: str) -> str:
     return "unknown"
 
 
-def step_archive(declarations_xlsx: Path, parsed_xlsx: Optional[Path] = None):
+def step_archive(
+    declarations_xlsx: Path,
+    run_dir: Path,
+    parsed_xlsx: Optional[Path] = None,
+):
     """
     Copy both the main declarations.xlsx and parsed xlsx into
     output/by_month/YYYY-MM/ using the Date and Time column
@@ -245,7 +268,8 @@ def step_archive(declarations_xlsx: Path, parsed_xlsx: Optional[Path] = None):
     sys.path.insert(0, str(SCRIPT_DIR))
     import pandas as pd
 
-    BY_MONTH_DIR.mkdir(parents=True, exist_ok=True)
+    by_month_dir = run_dir / "by_month"
+    by_month_dir.mkdir(parents=True, exist_ok=True)
 
     df = pd.read_excel(declarations_xlsx)
 
@@ -260,7 +284,7 @@ def step_archive(declarations_xlsx: Path, parsed_xlsx: Optional[Path] = None):
     log.info("  Detected month buckets: %s", sorted(months))
 
     for month in sorted(months):
-        month_dir = BY_MONTH_DIR / month
+        month_dir = by_month_dir / month
         month_dir.mkdir(parents=True, exist_ok=True)
 
         # Filter rows for this month
@@ -290,7 +314,7 @@ def step_archive(declarations_xlsx: Path, parsed_xlsx: Optional[Path] = None):
 
         log.info("  %s  →  %s/ (%d rows)", month, month_dir.name, len(month_df))
 
-    log.info("  Archive root: %s", BY_MONTH_DIR)
+    log.info("  Archive root: %s", by_month_dir)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -317,6 +341,8 @@ def main():
                    help="Override end date for scraping (default: today)")
     p.add_argument("--limit", type=int, metavar="N",
                    help="Limit number of rows to scrape (default: all)")
+    p.add_argument("--run-label", metavar="LABEL",
+                   help="Optional custom run folder name (default: YYYYMMDD_HHMMSS)")
     args = p.parse_args()
 
     # Default: run everything
@@ -325,12 +351,18 @@ def main():
     run_parse   = args.parse    or not any([args.scrape, args.parse])
     run_archive = args.archive   and not args.skip_archive
 
-    declarations_path = OUTPUT_DIR / "declarations.xlsx"
+    run_label = args.run_label or _datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_run_label = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in run_label)
+    run_dir = RUNS_DIR / safe_run_label
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    declarations_path = run_dir / "declarations.xlsx"
     parsed_path       = None
 
     # ── Step 1: Scrape ────────────────────────────────────────────────
     if run_scrape:
         declarations_path = step_scrape(
+            run_dir=run_dir,
             date_from=args.date_from,
             date_to=args.date_to,
             limit=args.limit,
@@ -338,15 +370,28 @@ def main():
 
     # ── Step 2: Dedup ────────────────────────────────────────────────
     if run_dedup and declarations_path.exists():
-        declarations_path = step_dedup(declarations_path)
+        declarations_path = step_dedup(declarations_path, run_dir=run_dir)
 
     # ── Step 3: Parse ────────────────────────────────────────────────
     if run_parse and declarations_path.exists():
-        parsed_path = step_parse(declarations_path)
+        parsed_path = step_parse(declarations_path, run_dir=run_dir)
 
     # ── Step 4: Archive ──────────────────────────────────────────────
     if run_archive and declarations_path.exists():
-        step_archive(declarations_path, parsed_path)
+        step_archive(declarations_path, run_dir=run_dir, parsed_xlsx=parsed_path)
+
+    # ── Create / update latest symlink ──────────────────────────────────
+    latest_link = RUNS_DIR / "latest"
+    if latest_link.is_symlink() or latest_link.exists():
+        if latest_link.is_symlink():
+            latest_link.unlink()
+        elif latest_link.is_dir():
+            shutil.rmtree(latest_link)
+    try:
+        latest_link.symlink_to(run_dir)
+        log.info("  Latest symlink: %s → %s", latest_link, run_dir.name)
+    except OSError as exc:
+        log.warning("  Could not create latest symlink: %s", exc)
 
     log.info("=" * 60)
     log.info("PIPELINE COMPLETE")
@@ -355,8 +400,10 @@ def main():
         log.info("  Main file    : %s", declarations_path)
     if parsed_path and parsed_path.exists():
         log.info("  Parsed file  : %s", parsed_path)
-    log.info("  Archive dir  : %s", BY_MONTH_DIR)
-    log.info("  Embedded PDFs: %s", OUTPUT_DIR / "embedded_files")
+    log.info("  Run dir      : %s", run_dir)
+    log.info("  Latest       : %s", latest_link)
+    log.info("  Master file  : %s", MASTER_DECLARATIONS)
+    log.info("  Embedded PDFs: %s", run_dir / "embedded_files")
 
 
 if __name__ == "__main__":

@@ -70,20 +70,16 @@ Use the macOS GUI:
 ## Usage
 
 ```bash
-# Full pipeline: scrape → dedup → parse → archive by month
+# 完整流程（自动创建 output/runs/<timestamp>/）
 python pipeline.py
 
-# Scrape only
-python pipeline.py --scrape
-
-# Parse existing declarations.xlsx
-python pipeline.py --parse
-
-# Custom date range
+# 只爬取
 python pipeline.py --scrape --date-from 2026-01-01 --date-to 2026-06-30
 
-# Build shareable Excel (embed PDFs + parse Invoice data)
+# 解析已有数据（默认读 latest，也可 --run <label> 指定）
 python build_shareable_excel.py --embed --parse
+python build_shareable_excel.py --parse --run 20260602_170000
+python build_shareable_excel.py --parse --run master
 ```
 
 ---
@@ -92,10 +88,13 @@ python build_shareable_excel.py --embed --parse
 
 | File | Description |
 |------|-------------|
-| `output/declarations.xlsx` | All declaration rows |
-| `output/downloads/` | Downloaded CCD / Invoice / Single Account PDFs |
-| `output/declarations_parsed_<from>_to_<to>.xlsx` | Parsed with InvoiceData / CCDData sheets |
-| `output/by_month/YYYY-MM/` | Snapshots archived by declaration month |
+| `output/runs/<run_id>/declarations.xlsx` | This run's merged declaration rows |
+| `output/runs/<run_id>/downloads/` | This run's downloaded CCD / Invoice / Single Account PDFs |
+| `output/runs/<run_id>/embedded_files/` | This run's copied/linked PDF files |
+| `output/runs/<run_id>/declarations_parsed_<from>_to_<to>.xlsx` | This run's parsed workbook with InvoiceData / CCDData sheets |
+| `output/runs/<run_id>/by_month/YYYY-MM/` | This run's snapshots archived by declaration month |
+| `output/runs/latest/` | Symlink → most recent run folder (convenient for downstream scripts) |
+| `output/master/declarations.xlsx` | Persistent master dataset used for cross-run dedup/merge |
 
 ---
 
@@ -106,11 +105,9 @@ crawler/
 ├── auth.py                  # PFX + Keychain authentication
 ├── build_shareable_excel.py # PDF embedding & Invoice/CCD parsing
 ├── config.example.py        # Template for config.py
-├── main.py                  # Standalone entry point
+├── extract_pem.py           # Extract cert/key from Keychain → PEM
 ├── pipeline.py              # Full end-to-end pipeline
 ├── scraper.py               # Playwright scraping logic
-├── setup_keychain.sh        # Helper to export Keychain cert → PEM
-├── setup_venv.sh            # Virtual environment setup script
 ├── requirements.txt         # Python dependencies
 ├── output/                  # Scraped data (gitignored)
 └── venv/                    # Virtual environment (gitignored)
@@ -140,5 +137,4 @@ PAGE_SIZE     = 50             # rows per page
 | "Unknown format" in Keychain | Double-click the `.pfx` in Finder instead of importing |
 | Certificate not found | Ensure it's in the **Login** keychain, not System |
 | Date filter not applied | Use `YYYY-MM-DD` format in `DATE_FROM` / `DATE_TO` |
-| Table not found | Check `output/nav_error.png` for a page screenshot |
-| Pagination not advancing | Inspect `scraper.py` selectors for the site's actual structure |
+| Table not found | Check `output/runs/latest/nav_error.png` for a page screenshot |

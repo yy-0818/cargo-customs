@@ -29,8 +29,11 @@ import re
 import shutil
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path as _Path
 from typing import Optional
+
+# Alias for use in type annotations throughout this file
+Path = _Path
 
 # Will be set in main() via `import config as _cfg`
 config = None  # type: ignore[assignment]
@@ -38,16 +41,83 @@ config = None  # type: ignore[assignment]
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-from pathlib import Path as _Path
+# ── Path Resolution ───────────────────────────────────────────────────────────
 
-_SCRIPT_DIR = _Path(__file__).parent.resolve()
-OUTPUT_DIR  = _SCRIPT_DIR / "output"
-EXCEL_PATH  = OUTPUT_DIR / "declarations.xlsx"
-FILES_DIR   = OUTPUT_DIR / "embedded_files"
+def _resolve_run_dir(run_label: Optional[str]) -> Path:
+    """
+    Resolve the effective run directory for this invocation.
 
-OUT_PARSED  = None   # filled in main()
-ACTUAL_DATE_FROM = None  # actual min date in data (or config fallback)
-ACTUAL_DATE_TO   = None  # actual max date in data (or config fallback)
+    Priority (first found wins):
+      1. Explicit --run <label>  →  output/runs/<label>
+      2. "latest" (default)      →  output/runs/latest (symlink)
+      3. "master"                 →  output/master/
+      4. "" (legacy fallback)     →  output/   (original flat structure)
+
+    Returns (resolved_dir, mode_label) where mode_label is the human-readable
+    qualifier used for output filenames.
+    """
+    SCRIPT_DIR = _Path(__file__).parent.resolve()
+    RUNS_DIR    = SCRIPT_DIR / "output" / "runs"
+    MASTER_DIR  = SCRIPT_DIR / "output" / "master"
+    LEGACY_DIR  = SCRIPT_DIR / "output"
+
+    if run_label:
+        label = run_label.strip()
+        # Explicit label — treat as a run subfolder
+        run_dir = RUNS_DIR / label
+        if run_dir.exists():
+            return run_dir, label
+        # Label might be "master" or a bare run name
+        if label == "master" and MASTER_DIR.exists():
+            return MASTER_DIR, "master"
+        if label == "latest" and (RUNS_DIR / "latest").is_symlink():
+            return (RUNS_DIR / "latest").resolve(), "latest"
+        if not run_dir.exists():
+            print(f"[build_shareable_excel] Run dir not found: {run_dir}")
+            print(f"  Available runs: {[p.name for p in RUNS_DIR.iterdir() if p.is_dir()] if RUNS_DIR.exists() else []}")
+        return run_dir, label
+
+    # No explicit label — try latest symlink first
+    latest = RUNS_DIR / "latest"
+    if latest.is_symlink():
+        return latest.resolve(), "latest"
+
+    # Fall back to master
+    if MASTER_DIR.exists():
+        return MASTER_DIR, "master"
+
+    # Last resort: old flat structure
+    return LEGACY_DIR, "legacy"
+
+
+def _resolve_paths(run_label: Optional[str] = None):
+    """
+    Resolve EXCEL_PATH and FILES_DIR based on the run structure.
+    Sets module-level globals so all existing references keep working.
+    """
+    global EXCEL_PATH, FILES_DIR, OUTPUT_DIR
+
+    run_dir, mode = _resolve_run_dir(run_label)
+
+    EXCEL_PATH = run_dir / "declarations.xlsx"
+    FILES_DIR  = run_dir / "embedded_files"
+    OUTPUT_DIR = run_dir   # used for OUT_PARSED / embed_out paths
+
+    print(f"[build_shareable_excel] Source run  : {run_dir}  (mode={mode})")
+    if not EXCEL_PATH.exists():
+        print(f"[build_shareable_excel] WARNING: declarations.xlsx not found at {EXCEL_PATH}")
+        print(f"  (only --embed / --parse that don't need it will work)")
+    return run_dir, mode
+
+
+# ── Lazy / stub globals (filled by _resolve_paths / main) ─────────────────────
+
+OUTPUT_DIR: Path = Path("output")   # placeholder; updated in main() via _resolve_paths
+EXCEL_PATH: Path = Path("output/declarations.xlsx")
+FILES_DIR:  Path = Path("output/embedded_files")
+OUT_PARSED: Optional[Path] = None
+ACTUAL_DATE_FROM: Optional[str] = None
+ACTUAL_DATE_TO:   Optional[str] = None
 
 FILE_COLS = ["E", "F", "G"]
 
@@ -1925,16 +1995,28 @@ def main():
     global config
     config = _cfg
 
-    parser = argparse.ArgumentParser(description="Build shareable Excel with embedded PDFs or parse Invoice data.")
+    parser = argparse.ArgumentParser(
+        description="Build shareable Excel with embedded PDFs or parse Invoice data.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
     parser.add_argument("--embed", action="store_true", help="Embed PDFs as BASE64 and add VBA macro")
     parser.add_argument("--parse", action="store_true", help="Parse Invoice PDFs and write to InvoiceData sheet")
+    parser.add_argument(
+        "--run", metavar="LABEL",
+        help=(
+            "Which run to process.  Defaults to 'latest' (output/runs/latest/). "
+            "Examples: --run 20260602_170000  |  --run master  |  --run latest"
+        ),
+    )
     args = parser.parse_args()
 
     if not args.embed and not args.parse:
         parser.print_help()
         return
 
-    # ── Determine actual date range from the data itself ─────────────────────
+    # ── Resolve source run directory ─────────────────────────────────────────
+    run_dir, mode = _resolve_paths(args.run)
     actual_from, actual_to = _actual_date_range(EXCEL_PATH)
     if actual_from and actual_to:
         date_from = actual_from
@@ -1951,6 +2033,10 @@ def main():
     OUT_PARSED = OUTPUT_DIR / _dated_parsed_name_for(date_from, date_to)
 
     if args.embed:
+        if not EXCEL_PATH.exists():
+            print(f"ERROR: declarations.xlsx not found at {EXCEL_PATH}")
+            print("  Run 'python pipeline.py --scrape' first, or use --parse without --embed.")
+            return 1
         print("=== EMBED MODE ===")
         embed_out = OUTPUT_DIR / f"declarations_share_{_date_suffix_for_range(date_from, date_to)}.xlsx"
         embedded = embed_pdfs(EXCEL_PATH, embed_out, FILES_DIR)
@@ -1966,9 +2052,11 @@ def main():
     elif args.parse:
         print("=== PARSE MODE ===")
         parsed_path = OUT_PARSED
-        shutil.copy2(EXCEL_PATH, parsed_path)
+        if EXCEL_PATH.exists():
+            shutil.copy2(EXCEL_PATH, parsed_path)
         parsed = parse_invoices_and_write(parsed_path, FILES_DIR)
         print(f"Done — {parsed} invoices parsed → 'InvoiceData' sheet in {parsed_path}")
+        print(f"      Output dir : {parsed_path.parent}")
 
 
 if __name__ == "__main__":
