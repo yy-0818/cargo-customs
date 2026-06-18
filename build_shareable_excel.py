@@ -1382,6 +1382,7 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
         "X": "Origin Country",
         "Y": "Dest Country",
         "Z": "Gross Weight (CCD)",
+        "AA": "Vehicle",
     }
 
     # Style helpers (re-use InvoiceData header style)
@@ -1463,6 +1464,7 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
             "net_weight_kg":   fields.get("net_weight_kg", ""),
             "shipper":         fields.get("shipper", ""),
             "consignee":       fields.get("consignee", ""),
+            "vehicle":         fields.get("vehicle", ""),
         }
 
         # Create one row per product
@@ -1646,19 +1648,20 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
 
     # Column map: letter → field key in sheet1_row_data
     col_field_map = [
-        ("N", "total_amount_usd"),
-        ("O", "ccd_status"),
-        ("P", "invoice_date"),
-        ("Q", "hs_summary"),
-        ("R", "total_weight_kg"),
-        ("S", "net_weight_kg"),
-        ("T", "shipper"),
-        ("U", "sender_inn"),
-        ("V", "receiver"),
-        ("W", "receiver_inn"),
-        ("X", "origin_country"),
-        ("Y", "dest_country"),
-        ("Z", "gross_weight_ccd"),
+        ("N",  "total_amount_usd"),
+        ("O",  "ccd_status"),
+        ("P",  "invoice_date"),
+        ("Q",  "hs_summary"),
+        ("R",  "total_weight_kg"),
+        ("S",  "net_weight_kg"),
+        ("T",  "shipper"),
+        ("U",  "sender_inn"),
+        ("V",  "receiver"),
+        ("W",  "receiver_inn"),
+        ("X",  "origin_country"),
+        ("Y",  "dest_country"),
+        ("Z",  "gross_weight_ccd"),
+        ("AA", "vehicle"),
     ]
 
     for row in ws_main.iter_rows(min_row=2):
@@ -1682,9 +1685,10 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
 
     # Auto-size Sheet1 new columns
     col_widths = {
-        "N": 22, "O": 28, "P": 14, "Q": 20,
-        "R": 18, "S": 18, "T": 35, "U": 16,
-        "V": 35, "W": 16, "X": 20, "Y": 20, "Z": 18,
+        "N":  22, "O":  28, "P":  14, "Q":  20,
+        "R":  18, "S":  18, "T":  35, "U":  16,
+        "V":  35, "W":  16, "X":  20, "Y":  20, "Z":  18,
+        "AA": 20,
     }
     for cl, width in col_widths.items():
         ws_main.column_dimensions[cl].width = width
@@ -1740,6 +1744,7 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
                 "invoice_date":   rec["invoice_date"],
                 "shipper":        rec["shipper"],
                 "consignee":      rec["consignee"],
+                "vehicle":        rec.get("vehicle", ""),
                 "contract_no":     rec.get("contract_no", ""),
                 "contract_date":   rec.get("contract_date", ""),
                 "datetime_val":   rec.get("datetime_val", ""),

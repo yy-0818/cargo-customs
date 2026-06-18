@@ -40,22 +40,23 @@ COL_STATUS = [
 ]
 COL_TRANSPORT = [
     "Тип транспорта", "Type of Transport", "Вид транспорта",
-    "Transport turi",
+    "Видтранспорта", "Transport turi",
 ]
 COL_CCD = [
-    "CCD", "ЭЦП", "CCD (ЭЦП)", "ЭЦП декларации", "CCD fayli",
-    "Документ CCD",
+    "ГТД", "CCD", "ЭЦП", "CCD (ЭЦП)", "ЭЦП декларации", "CCD fayli",
+    "Документ CCD", "Таможенная декларация",
 ]
 COL_INVOICE = [
     "Инвойс", "Invoice", "Счёт-фактура", "Faktura", "Factura",
 ]
 COL_SINGLE_ACCOUNT = [
-    "Единый счёт", "Single Account", "Единый лицевой счёт",
-    "Лицевой счёт", "LC Schot", "LC",
+    "Единый счёт", "Единый счет", "Single Account",
+    "Единый лицевой счёт", "Единый лицевой счет",
+    "Лицевой счёт", "Лицевой счет", "LC Schot", "LC",
 ]
 COL_REF_CCD = [
-    "Рег. номер ЭЦП", "Reference Number CCD", "Регистрационный номер",
-    "Номер ЭЦП", "CCD Reference",
+    "Справочный номер", "Рег. номер ЭЦП", "Reference Number CCD",
+    "Регистрационный номер", "Номер ЭЦП", "CCD Reference",
 ]
 COL_CONSIGNER = [
     "Отправитель", "Consigner", "Грузоотправитель", "Экспортёр",
@@ -81,50 +82,116 @@ COL_DATETIME = [
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-def _wait_for_table(page: Page, timeout: int = 60_000) -> bool:
+def _wait_for_table(page: Page, timeout: int = 60_000) -> dict:
     """
     Wait for the #ExportDecl table to load.
 
-    Returns True when the table element exists (with or without rows).
-    Fails only if the table never appears at all.
+    Also intercepts the DataTables AJAX request to capture the real API URL
+    and parameter names used by the server.
+
+    Returns a dict: {"table_found": bool, "dt_ajax_url": str|None, "dt_ajax_params": dict}
+    The caller uses dt_ajax_url/params to reconstruct filtered requests.
     """
     import time as _time
 
     print(f"[scraper] Waiting for #ExportDecl table (timeout={timeout//1000}s)...")
 
-    # ── Step 1: Wait for the table element to exist in DOM ──────────────────
-    deadline = _time.monotonic() + timeout
+    # ── Intercept AJAX requests to capture the DataTables API URL and params ─────
+    ajax_log: list = []
 
-    while _time.monotonic() < deadline:
-        try:
-            table_count = page.locator("#ExportDecl").count()
-            print(f"  [debug] #ExportDecl in DOM: {table_count}")
-            if table_count > 0:
-                print("[scraper]   Table element found in DOM.")
-                break
-        except Exception as exc:
-            print(f"  [debug] DOM check error: {exc}")
-        _time.sleep(1)
-    else:
-        print("[scraper] ERROR: #ExportDecl table never appeared in DOM.")
-        return False
+    def _on_request(request):
+        url = request.url
+        if "ExportDecl" in url or "/export" in url.lower() or "DataTables" in url:
+            post_data = None
+            if request.method == "POST":
+                try:
+                    pdb = request.post_data_buffer
+                    post_data = bytes(pdb).decode("utf-8", errors="replace") if pdb else None
+                except Exception:
+                    post_data = str(request.post_data) if request.post_data else None
+            ajax_log.append({"url": url, "method": request.method, "post": post_data})
 
-    # ── Step 2: Wait for table headers ───────────────────────────────────────
-    while _time.monotonic() < deadline:
-        try:
-            th_count = page.locator("#ExportDecl thead th").count()
-            print(f"  [debug] Table headers: {th_count}")
-            if th_count > 0:
-                print("[scraper]   Table headers loaded.")
-                break
-        except Exception:
-            pass
-        _time.sleep(1)
-    else:
-        print("[scraper] WARNING: Table headers did not load within timeout.")
+    page.on("request", _on_request)
 
-    print("[scraper] Table ready — headers loaded (may have 0 rows if no data matches filter).")
-    return True
+    result = {"table_found": False, "dt_ajax_url": None, "dt_ajax_params": {}}
+
+    try:
+        # ── Step 1: Wait for the table element to exist in DOM ──────────────────
+        deadline = _time.monotonic() + timeout
+
+        while _time.monotonic() < deadline:
+            try:
+                table_count = page.locator("#ExportDecl").count()
+                print(f"  [debug] #ExportDecl in DOM: {table_count}")
+                if table_count > 0:
+                    print("[scraper]   Table element found in DOM.")
+                    result["table_found"] = True
+                    break
+            except Exception as exc:
+                print(f"  [debug] DOM check error: {exc}")
+            _time.sleep(1)
+        else:
+            print("[scraper] ERROR: #ExportDecl table never appeared in DOM.")
+            return result
+
+        # ── Step 2: Wait for table headers ───────────────────────────────────────
+        while _time.monotonic() < deadline:
+            try:
+                th_count = page.locator("#ExportDecl thead th").count()
+                print(f"  [debug] Table headers: {th_count}")
+                if th_count > 0:
+                    print("[scraper]   Table headers loaded.")
+                    break
+            except Exception:
+                pass
+            _time.sleep(1)
+        else:
+            print("[scraper] WARNING: Table headers did not load within timeout.")
+
+        # ── Step 3: Wait for DataTables AJAX request to fire ─────────────────────
+        # Give DT a moment to trigger its initial data fetch
+        print("[scraper] Waiting for DataTables AJAX request...")
+        _time.sleep(3)
+
+        if ajax_log:
+            entry = ajax_log[0]
+            print(f"[scraper]   Captured AJAX: {entry['method']} {entry['url'][:150]}")
+            if entry.get("post"):
+                print(f"[scraper]   POST params: {entry['post'][:500]}")
+                result["dt_ajax_url"] = entry["url"]
+                # Parse POST body into dict
+                params = {}
+                for pair in entry["post"].split("&"):
+                    if "=" in pair:
+                        k, v = pair.split("=", 1)
+                        params[urllib.parse.unquote(k)] = urllib.parse.unquote(v)
+                result["dt_ajax_params"] = params
+        else:
+            # No AJAX captured — try to extract from DataTables object directly
+            print("[scraper] No AJAX captured — querying DataTables object directly...")
+            dt_info = page.evaluate("""
+                () => {
+                    const $ = window.$ || window.jQuery;
+                    const table = $('#ExportDecl').DataTable();
+                    if (!table) return null;
+                    return {
+                        ajaxUrl: table.ajax.url ? table.ajax.url() : null,
+                        lastParams: table.ajax.params ? table.ajax.params() : null,
+                        settings: table.settings() ? table.settings().init() : null,
+                    };
+                }
+            """)
+            if dt_info:
+                print(f"[scraper]   DT ajaxUrl: {dt_info.get('ajaxUrl')}")
+                print(f"[scraper]   DT lastParams: {dt_info.get('lastParams')}")
+                result["dt_ajax_url"] = dt_info.get("ajaxUrl")
+                result["dt_ajax_params"] = dt_info.get("lastParams") or {}
+
+        print("[scraper] Table ready — headers loaded (may have 0 rows if no data matches filter).")
+    finally:
+        page.remove_listener("request", _on_request)
+
+    return result
 
 
 def _deduplicate_headers(th_texts: list[str]) -> list[str]:
@@ -254,6 +321,22 @@ def _ask_row_limit(default_limit: Optional[int]) -> Optional[int]:
         return None
 
 
+# ── TLS / Session helpers ─────────────────────────────────────────────────────
+
+def _load_session_cookies() -> list[dict]:
+    """
+    Load cookies from session.json (written by auth.py).
+    Returns a list of cookie dicts compatible with requests.Session.cookies.set().
+    """
+    session_file = Path(__file__).parent / "session.json"
+    if not session_file.exists():
+        logger.warning("[batch] session.json not found; downloads may fail (not authenticated)")
+        return []
+    with open(session_file) as f:
+        data = json.load(f)
+    return data.get("cookies", [])
+
+
 # ── Download helpers ───────────────────────────────────────────────────────────
 
 def _download_file(
@@ -337,6 +420,102 @@ def _resolve_inline_url(page: Page, url: str) -> Optional[bytes]:
         return None
     except Exception:
         return None
+
+
+def _batch_download_urls(
+    page: Page,
+    context: BrowserContext,
+    tasks: list[dict],
+    dest_dir: Path,
+    concurrency: int = 5,
+    max_retries: int = 3,
+    base_delay: float = 1.0,
+) -> dict[str, Optional[str]]:
+    """
+    Download invoice PDFs using requests (cookie-only, no client cert needed).
+    CCD and SA files are skipped — they require TLS client-cert which is
+    difficult to automate in batch.
+    """
+    import concurrent.futures
+    import time as _time
+    import requests
+
+    results: dict[str, Optional[str]] = {}
+    tasks_pending: list[dict] = []
+
+    for task in tasks:
+        if "local_path" in task:
+            results[task["dest_name"]] = task["local_path"]
+        else:
+            tasks_pending.append(task)
+
+    if not tasks_pending:
+        return results
+
+    # Only handle invoice downloads; skip CCD and SA
+    invoice_tasks = [t for t in tasks_pending if "/export/pdf/invoice/" in t["url"]]
+    skipped = len(tasks_pending) - len(invoice_tasks)
+
+    if skipped:
+        print(f"[batch] Skipping {skipped} CCD/SA tasks (no TLS client-cert download support)")
+        for t in tasks_pending:
+            if t not in invoice_tasks:
+                results[t["dest_name"]] = None
+
+    if not invoice_tasks:
+        return results
+
+    session_cookies = _load_session_cookies()
+    shared_session = requests.Session()
+    for c in session_cookies:
+        shared_session.cookies.set(c["name"], c["value"],
+                                 domain=c.get("domain", "cargo.customs.uz"),
+                                 path=c.get("path", "/"))
+    shared_session.headers.update({"User-Agent": "Mozilla/5.0"})
+
+    def _download_invoice(task: dict) -> tuple[str, Optional[str]]:
+        url = task["url"]
+        dest_name = task["dest_name"]
+        for attempt in range(max_retries):
+            try:
+                resp = shared_session.get(url, timeout=30)
+                if not resp.ok:
+                    logger.warning("    [batch] HTTP %s for %s (attempt %d)",
+                                   resp.status_code, url, attempt + 1)
+                    if attempt < max_retries - 1:
+                        _time.sleep(base_delay * (2 ** attempt) + attempt * 0.3)
+                    continue
+                content_type = resp.headers.get("content-type", "")
+                content = resp.content
+                ext = _ext_from_mime(content_type, url, content)
+                final_path = dest_dir / f"{dest_name}{ext}"
+                final_path.write_bytes(content)
+                logger.info("    [batch] Downloaded: %s (%s)",
+                            final_path.name, content_type[:40])
+                return dest_name, str(final_path)
+            except Exception as exc:
+                logger.warning("    [batch] Failed %s (attempt %d): %s",
+                               url, attempt + 1, exc)
+                if attempt < max_retries - 1:
+                    _time.sleep(base_delay * (2 ** attempt) + attempt * 0.3)
+                else:
+                    return dest_name, None
+        return dest_name, None
+
+    print(f"[batch] Downloading {len(invoice_tasks)} invoice tasks at concurrency={concurrency}...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+        futures = {executor.submit(_download_invoice, t): t for t in invoice_tasks}
+        for fut in concurrent.futures.as_completed(futures):
+            task = futures[fut]
+            try:
+                dest_name, path = fut.result()
+                results[dest_name] = path
+            except Exception as exc:
+                logger.warning("    [batch] Unexpected exception for %s: %s",
+                               task["url"], exc)
+                results[task["dest_name"]] = None
+
+    return results
 
 
 def _ext_from_mime(mime: str, url: str, content: Optional[bytes] = None) -> str:
@@ -427,47 +606,65 @@ def scrape_declarations(
     dl_dir = out_dir / "downloads"
     dl_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Wait for the target page to load ───────────────────────────────────────
-    table_found = _wait_for_table(page)
-    if not table_found:
+    # ── Wait for the target page to load and capture AJAX config ──────────────────
+    wait_result = _wait_for_table(page)
+    if not wait_result["table_found"]:
         page.screenshot(path="output/scrape_start_error.png")
         print("[scraper] ERROR: Table never appeared.")
         raise RuntimeError("Table not found after navigation")
 
-    # ── Now that we're on the page, ask user for options ───────────────────────
+    dt_ajax_url = wait_result.get("dt_ajax_url")
+    dt_params = wait_result.get("dt_ajax_params", {})
+    print(f"[scraper] Captured DT AJAX URL: {dt_ajax_url}")
+    print(f"[scraper] Captured DT params: {dt_params}")
+
+    # ── Ask user for date range ──────────────────────────────────────────────
     print("\n[scraper] Target page loaded. Collecting options...\n")
     date_from, date_to = _ask_date_range(date_from, date_to)
     date_from = date_from.strip()
     date_to   = date_to.strip()
 
-    # ── Apply date filter ─────────────────────────────────────────────────────
-    _apply_date_filter(page, date_from, date_to)
+    # ── Apply Show All to DataTables ────────────────────────────────────────────
+    print(f"[scraper] Applying Show All to DataTables...")
+    try:
+        page.evaluate("""
+            () => {
+                const $ = window.$ || window.jQuery;
+                const dt = $('#ExportDecl').DataTable();
+                if (dt) {
+                    dt.page.len(-1).draw();
+                }
+            }
+        """)
+    except Exception as exc:
+        print(f"  Show All failed: {exc}")
 
-    # ── Set DataTable to show ALL rows (before waiting for data) ─────────────
-    # Must happen BEFORE the data-wait loop so we load all pages at once.
-    _set_show_all(page)
-
-    # ── Wait for all data to load after filtering ────────────────────────────
-    print("[scraper] Waiting for all data to load...")
+    # ── Wait for the filtered data to load ────────────────────────────────────
+    print("[scraper] Waiting for filtered data...")
     import time as _time
-    for i in range(60):  # up to 60 seconds
+    deadline = _time.monotonic() + 30
+    data_loaded = False
+    while _time.monotonic() < deadline:
         _time.sleep(1)
         try:
+            total_info = page.locator("#ExportDecl_info").inner_text(timeout=2_000)
+            elapsed = int(_time.monotonic() - deadline + 30)
             row_count = page.locator("#ExportDecl tbody tr").count()
-            total_displayed = page.locator("#ExportDecl_info").inner_text(timeout=2_000)
-            print(f"  [{i+1}s] {row_count} rows in DOM, info: {total_displayed[:60]}")
-            # DataTable is ready when the info text mentions the full total
-            # e.g. "Showing 1 to 50 of 123 entries"
-            if row_count > 0 and ("to" in total_displayed or "of" in total_displayed):
-                # Check if pagination is gone (all rows on one page)
-                page_dropdown = page.locator("#ExportDecl_length").inner_text(timeout=1_000)
-                print(f"  DataTable info: {total_displayed}")
-                print(f"  Page dropdown: {page_dropdown}")
+            print(f"  [{elapsed}s] {row_count} rows, info: {total_info[:60]}")
+            import re as _re
+            # Match "of N entries" where N > 0
+            if _re.search(r"(?:из|of)\s*[1-9]\d*\s*(?:записей|entries)", total_info, _re.IGNORECASE):
+                data_loaded = True
+                break
+            # Also accept rows in DOM even if info text is odd
+            if row_count > 0 and _re.search(r"\d+", total_info):
+                data_loaded = True
                 break
         except Exception:
             pass
-    else:
-        print("[scraper] WARNING: Data may not have fully loaded.")
+
+    if not data_loaded:
+        print("  WARNING: data may not have loaded, proceeding anyway...")
 
     # ── Ask user for row limit (after we know the real total) ─────────────────
     current_rows = page.locator("#ExportDecl tbody tr").count()
@@ -507,6 +704,7 @@ def scrape_declarations(
     print(f"[scraper] {row_count} rows on this page.")
 
     rows: list[dict] = []
+    download_tasks: list[dict] = []
     limit = max_rows if max_rows is not None else row_count
     if max_rows is not None:
         print(f"[scraper] Limiting to {max_rows} rows.")
@@ -534,39 +732,89 @@ def scrape_declarations(
         inv_path, inv_url = inv_info
         sa_path,  sa_url  = sa_info
 
-        # Download files
-        if not ccd_path and ccd_url:
-            ccd_path = _download_file(page, context, ccd_url, dl_dir, f"{row_num:04d}_ccd") or ccd_url
-        if not inv_path and inv_url:
-            inv_path = _download_file(page, context, inv_url, dl_dir, f"{row_num:04d}_invoice") or inv_url
-        if not sa_path and sa_url:
-            sa_path = _download_file(page, context, sa_url, dl_dir, f"{row_num:04d}_sa") or sa_url
+        # Collect download tasks for batch concurrent download
+        if ccd_url and not ccd_path:
+            download_tasks.append({"url": ccd_url, "dest_name": f"{row_num:04d}_ccd"})
+        elif not ccd_url:
+            # Debug: show CCD cell HTML when no URL found (first 3 rows only)
+            if row_num <= 3 and idx_ccd is not None:
+                try:
+                    ccd_html = cells.nth(idx_ccd).inner_html()
+                    print(f"  [row {row_num}] CCD cell (no URL found): {ccd_html[:200]}")
+                except Exception:
+                    pass
+        if inv_url and not inv_path:
+            download_tasks.append({"url": inv_url, "dest_name": f"{row_num:04d}_invoice"})
+        if sa_url and not sa_path:
+            download_tasks.append({"url": sa_url, "dest_name": f"{row_num:04d}_sa"})
+        elif not sa_url:
+            if row_num <= 3 and idx_sa is not None:
+                try:
+                    sa_html = cells.nth(idx_sa).inner_html()
+                    print(f"  [row {row_num}] SA cell (no URL found): {sa_html[:200]}")
+                except Exception:
+                    pass
 
         rows.append({
             "No.":                      row_num,
             "Declaration Number":        decl_num    or "",
             "Status Name":               status      or "",
             "Transport Type":             transp      or "",
-            "CCD":                       str(ccd_path) if ccd_path else "",
-            "Invoice":                   str(inv_path) if inv_path else "",
-            "Single Account":            str(sa_path)  if sa_path  else "",
+            "CCD":                       "",  # filled after Phase 2
+            "Invoice":                   "",
+            "Single Account":            "",
             "CCD Reference Number":      ref_ccd     or "",
             "Consigner":                 consigner   or "",
             "Consignee":                 consignee   or "",
             "Contract Number":           contract_no  or "",
             "Contract Date":             contract_dt  or "",
             "Date and Time":             datetime_val or "",
+            "_row_num": row_num,
         })
 
         if row_num % 50 == 0:
-            print(f"  Processed {row_num}/{row_count} rows...")
-            # Write partial Excel so progress is saved
-            df_partial = pd.DataFrame(rows)
-            xlsx_path = out_dir / "declarations.xlsx"
-            _write_excel(df_partial, xlsx_path)
-            print(f"  Partial save: {xlsx_path} ({len(df_partial)} rows)")
+            print(f"  Extracted {row_num}/{min(limit, row_count)} rows, {len(download_tasks)} download tasks queued...")
 
-    # ── Final Excel save ─────────────────────────────────────────────────────
+    # ── Phase 2: Batch download all files concurrently ───────────────────────────
+    if download_tasks:
+        downloaded = _batch_download_urls(
+            page,
+            context,
+            download_tasks,
+            dl_dir,
+            concurrency=10,
+            max_retries=3,
+            base_delay=1.0,
+        )
+        # Map downloaded paths back to rows
+        for task in download_tasks:
+            dest_name = task["dest_name"]
+            path = downloaded.get(dest_name)
+            if not path:
+                continue
+            # Parse row number and file type from dest_name like "0001_ccd"
+            try:
+                parts = dest_name.rsplit("_", 1)
+                row_num_str = parts[0]
+                suffix = parts[1]
+                target_row_num = int(row_num_str)
+                col_map = {"ccd": "CCD", "invoice": "Invoice", "sa": "Single Account"}
+                col = col_map.get(suffix)
+                if col:
+                    for r in rows:
+                        if r["No."] == target_row_num and r[col] == "":
+                            r[col] = path
+                            break
+            except (ValueError, IndexError):
+                pass
+    else:
+        print("[scraper] No new files to download (all cached).")
+
+    # Remove internal marker column
+    for r in rows:
+        r.pop("_row_num", None)
+
+    # ── Phase 3: Write Excel ─────────────────────────────────────────────────────
     df = pd.DataFrame(rows)
     xlsx_path = out_dir / "declarations.xlsx"
     _write_excel(df, xlsx_path)
@@ -690,194 +938,6 @@ def _make_absolute(url: str) -> str:
         return url
     return urllib.parse.urljoin(config.BASE_URL, url)
 
-
-def _apply_date_filter(page: Page, date_from: str, date_to: str):
-    """
-    Fill the date inputs on the page and click Update.
-
-    The page uses YYYY-MM-DD format (HTML date input) and an 'Update' button.
-    """
-    print(f"[scraper] Setting date filter: {date_from}  →  {date_to}")
-
-    # Convert DD.MM.YYYY → YYYY-MM-DD (website uses HTML date input type)
-    def _to_hyphen(d: str) -> str:
-        d = d.strip()
-        if "/" in d:
-            parts = d.split("/")
-            if len(parts) == 3:
-                return f"{parts[2]}-{parts[1]}-{parts[0]}"
-        if "." in d:
-            parts = d.split(".")
-            if len(parts) == 3:
-                return f"{parts[2]}-{parts[1]}-{parts[0]}"
-        return d
-
-    date_from_hyphen = _to_hyphen(date_from)
-    date_to_hyphen   = _to_hyphen(date_to)
-
-    # ── Try each selector strategy ─────────────────────────────────────────────
-    selectors = [
-        # HTML date inputs with IDs (most likely)
-        ("input[type='date']#DT1",     "input[type='date']#DT2",     "Update"),
-        ("input[id='DT1']",            "input[id='DT2']",            "Update"),
-        # Generic HTML date inputs
-        ("input[type='date']",         "input[type='date']",         "Update"),
-        # Text inputs
-        ("input[placeholder*='rom']",      "input[placeholder*='do']",      "Update"),
-        ("input[placeholder*='From']",      "input[placeholder*='To']",      "Update"),
-        ("#dateFrom",                       "#dateTo",                       "Update"),
-        ("[name='dateFrom']",               "[name='dateTo']",               "Update"),
-    ]
-
-    for sel_from, sel_to, btn_text in selectors:
-        try:
-            from_input = page.locator(sel_from).first
-            to_input   = page.locator(sel_to).first
-
-            print(f"  [debug] Trying selectors: {sel_from} + {sel_to}")
-
-            from_input.fill(date_from_hyphen, timeout=3_000)
-            to_input.fill(date_to_hyphen,   timeout=3_000)
-            print(f"  [debug] Filled dates: {date_from_hyphen} / {date_to_hyphen}")
-
-            # Find and click Update button
-            update_btn = page.get_by_text(btn_text, exact=False).first
-            update_btn.click(timeout=3_000)
-            print(f"  [debug] Clicked '{btn_text}' button.")
-
-            page.wait_for_load_state("networkidle", timeout=20_000)
-            print(f"[scraper] Date filter applied successfully.")
-            return
-        except Exception as exc:
-            print(f"  [debug] Selector failed: {exc}")
-            continue
-
-    print("[scraper] WARNING: Could not apply date filter — no matching inputs found.")
-    print("            Page HTML snippet:")
-    try:
-        html = page.locator("#ExportDecl_length").inner_html(timeout=2_000)
-        print(f"            {html[:300]}")
-    except Exception:
-        pass
-
-
-def _set_show_all(page: Page) -> bool:
-    """
-    Click the DataTable 'Bce' / 'All' dropdown to display all entries on one page.
-    Returns True if successful, False otherwise.
-
-    The key fix: after changing the dropdown value, we actively poll until
-    the DataTable has finished reloading (by watching #ExportDecl_info text).
-    """
-    print("[scraper] Setting DataTable to show all rows...")
-
-    import time as _time
-
-    # ── Strategy 1: jQuery DataTables API ─────────────────────────────────────
-    try:
-        result = page.evaluate("""
-            () => {
-                const $ = window.$ || window.jQuery;
-                const tables = [];
-                $('table').each(function() {
-                    const dt = $(this).DataTable();
-                    if (dt && dt.page) {
-                        dt.page.len(-1).draw();  // -1 = all
-                        tables.push({ success: true, id: this.id });
-                    }
-                });
-                return tables;
-            }
-        """)
-        if result and len(result) > 0:
-            print(f"  jQuery API succeeded: {result}")
-            # Wait for DataTable to finish loading
-            if _wait_dt_reload(page):
-                return True
-            print("  jQuery set but DataTable did not reload in time.")
-    except Exception as exc:
-        print(f"  jQuery approach failed: {exc}")
-
-    # ── Strategy 2: Direct <select> + change event ─────────────────────────────
-    try:
-        page.evaluate("""
-            () => {
-                // Find the dropdown inside #ExportDecl_length
-                const sel = document.querySelector('#ExportDecl_length select');
-                if (!sel) {
-                    // Fallback: any select near any table
-                    const parent = document.querySelector('[id*="length"] select')
-                        || document.querySelector('.dataTables_length select');
-                    if (parent) {
-                        Array.from(parent.options).forEach(opt => {
-                            if (opt.value === '-1' || opt.textContent.trim().toLowerCase().includes('all')) {
-                                parent.value = opt.value;
-                                parent.dispatchEvent(new Event('change', { bubbles: true }));
-                            }
-                        });
-                    }
-                    return;
-                }
-                Array.from(sel.options).forEach(opt => {
-                    if (opt.value === '-1' || opt.textContent.trim().toLowerCase().includes('all')) {
-                        sel.value = opt.value;
-                        sel.dispatchEvent(new Event('change', { bubbles: true }));
-                    }
-                });
-            }
-        """)
-        print("  Dispatched change event on DataTable length select.")
-        if _wait_dt_reload(page):
-            return True
-        print("  Select changed but DataTable did not reload in time.")
-    except Exception as exc:
-        print(f"  Select approach failed: {exc}")
-
-    print("  WARNING: Could not set 'Show All' reliably.")
-    return False
-
-
-def _wait_dt_reload(page: Page, timeout: int = 60) -> bool:
-    """
-    Poll #ExportDecl until DataTable has finished reloading after a change.
-    Returns True when the info text changes (meaning data was refreshed),
-    or when rows are definitely present.  Returns False on timeout.
-    """
-    import time as _time
-
-    print("  Waiting for DataTable to reload...")
-    deadline = _time.monotonic() + timeout
-    prev_info = ""
-
-    while _time.monotonic() < deadline:
-        _time.sleep(1)
-        try:
-            info = page.locator("#ExportDecl_info").inner_text(timeout=2_000)
-            rows = page.locator("#ExportDecl tbody tr").count()
-            # "Showing X to Y of Z entries" — Z is the total
-            # If Z > 50 (default page size) and rows == Z, we're done
-            print(f"  [{int(_time.monotonic()-deadline+timeout)}s] info='{info}', rows={rows}")
-            if info != prev_info and rows > 0:
-                prev_info = info
-                # Info text changed — give it one more second to stabilise
-                _time.sleep(1.5)
-                rows2 = page.locator("#ExportDecl tbody tr").count()
-                print(f"  Stable: {rows2} rows, info='{info}'")
-                return True
-        except Exception:
-            pass
-
-    # Timeout — still return True if we have rows
-    try:
-        rows = page.locator("#ExportDecl tbody tr").count()
-        if rows > 0:
-            print(f"  Timeout, but {rows} rows present — continuing.")
-            return True
-    except Exception:
-        pass
-
-    print("  DataTable reload timeout — no rows detected.")
-    return False
 
 
 def _go_to_next_page(page: Page) -> bool:
