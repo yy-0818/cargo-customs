@@ -203,7 +203,7 @@ Attribute VB_Name = "OpenFile"
 ' ============================================================
 '  HOW TO USE
 '  1. Open the workbook, enable macros when prompted.
-'  2. Click on any CCD / Invoice / Single Account cell.
+'  2. Click on any Invoice cell.
 '  3. Press Ctrl+Shift+O  ← the embedded file opens.
 '
 '  You can also right-click the sheet tab → View Code,
@@ -237,7 +237,7 @@ Sub OpenEmbeddedFile()
     Dim selVal As String
     selVal = Trim(ActiveCell.Value)
     If selVal = "" Then
-        MsgBox "Click on a CCD / Invoice / Single Account cell first.", vbExclamation
+        MsgBox "Click on an Invoice cell first.", vbExclamation
         Exit Sub
     End If
 
@@ -821,7 +821,7 @@ def embed_pdfs(src_excel: Path, dst_excel: Path, files_dir: Path):
     ws_help["A1"] = "HOW TO OPEN EMBEDDED FILES"
     ws_help["A1"].font = Font(bold=True, size=14, color="366092")
     ws_help["A2"] = (
-        "1. Click on any cell in the CCD, Invoice, or Single Account column.\n"
+        "1. Click on any cell in the Invoice column.\n"
         "2. Press Ctrl+Shift+O  →  the file opens in your default app.\n\n"
         "Alternatively:\n"
         "  • Press Alt+F11 to open the VBA editor.\n"
@@ -865,500 +865,24 @@ def embed_pdfs(src_excel: Path, dst_excel: Path, files_dir: Path):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PARSE CCD
-# ─────────────────────────────────────────────────────────────────────────────
-
-def parse_ccd(pdf_path: Path) -> dict:
-    """
-    Extract structured fields from a CCD (Cargo Customs Declaration) PDF.
-
-    CCD structure (Узбекский формат ГТД):
-      - Page 1 (main): header with sender/receiver/totals/status, then goods 1..N
-      - Pages 2..N (Добавочный лист): additional goods rows only
-      - "-- X of Y --" markers separate pages
-
-    Returns dict with header fields + 'products': list[dict]
-    """
-
-    _pdfplumber()
-    result: dict = {
-        "decl_number":      "",
-        "decl_datetime":   "",
-        "sender":         "",
-        "sender_inn":     "",
-        "receiver":       "",
-        "receiver_inn":   "",
-        "declarant":       "",
-        "origin_country": "",
-        "dest_country":   "",
-        "transport":      "",
-        "incoterms":      "",
-        "currency":       "",
-        "fob_total":      "",
-        "gross_weight":   "",
-        "net_weight":     "",
-        "stat_value":     "",
-        "duty_rate":      "",
-        "duty_amount":    "",
-        "status":         "",
-        "approver":       "",
-        "approval_date":  "",
-        "products":       [],
-        "raw_text":       "",
-    }
-
-    try:
-        with pdfplumber.open(pdf_path) as pdf:
-            pages_text = [p.extract_text() or "" for p in pdf.pages]
-        result["raw_text"] = "\n".join(pages_text)
-    except Exception:
-        return result
-
-    text = result["raw_text"]
-    text_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-
-    # ── Split into pages ─────────────────────────────────────────
-    page_sections: list[str] = []
-    current = []
-    for ln in text_lines:
-        if re.match(r"-- \d+ of \d+ --", ln):
-            if current:
-                page_sections.append("\n".join(current))
-            current = []
-        else:
-            current.append(ln)
-    if current:
-        page_sections.append("\n".join(current))
-
-    if not page_sections:
-        page_sections = [text]
-
-    main_page = page_sections[0]
-    add_pages = page_sections[1:]
-
-    # ── Header extraction from main page ──────────────────────────
-
-    # Declaration number: "ТД 1  EK20260335415"
-    m = re.search(r"ТД\s*\d+\s+([A-Z0-9]+)", main_page)
-    if not m:
-        m = re.search(r"ТД\s+(\d+)\s+([A-Z0-9]+)", main_page)
-    if m:
-        result["decl_number"] = m.group(2) if m.lastindex == 2 else m.group(1)
-
-    # Declaration datetime: "20.05.2026 03:14:27"
-    m = re.search(r"(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}:\d{2})", main_page)
-    if m:
-        result["decl_datetime"] = m.group(1)
-
-    # Sender: find company name block — appears between "ЭК 10" and the "Получатель" section.
-    # INN appears as "ИНН:310371475 Регион: 1727407" within the sender block.
-    inn_m = re.search(r"ЭК\s+\d+\s*\n(.*?)(?=\n\s*Получатель)", main_page, re.DOTALL)
-    if inn_m:
-        block = inn_m.group(1)
-        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-        inn_val = ""
-        clean = []
-        for ln in lines:
-            # Non-greedy .*? ensures we stop at the first digit after colon
-            m_inn = re.search(r"ИНН.*?(\d{5,15})", ln)
-            if m_inn:
-                inn_val = m_inn.group(1)
-            elif re.search(r"(?:MCHJ|ОсОО|ООО|O'O|SA|SRL|LLC|GMBH|INTL|INTERNATIONAL|CERAMICS|GROUP|AO|Inc\.|Corp\.)", ln):
-                clean.append(ln)
-            elif re.match(r"^(?:Адрес|г\.|г |Тел:|тел:|Address)", ln):
-                clean.append(ln)
-        result["sender"] = " ".join(clean).strip()
-        result["sender_inn"] = inn_val
-
-    # Also try scanning the full text for "ИНН:" as a fallback
-    if not result["sender_inn"]:
-        inn_all = re.findall(r"ИНН.*?(\d{5,15})", main_page)
-        if inn_all:
-            result["sender_inn"] = inn_all[0]
-
-    # Receiver: company name block after "Получатель/импортер" label
-    recv_m = re.search(
-        r"Получатель/импортер[^\n]*\n(.*?)(?=\n\s*Итого\s*|\n\s*Декларант\s*|\n\s*14\s+Декларант)",
-        main_page, re.DOTALL
-    )
-    if recv_m:
-        block = recv_m.group(1)
-        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-        inn_val = ""
-        clean = []
-        for ln in lines:
-            m_inn = re.search(r"ИНН.*?(\d{5,15})", ln)
-            if m_inn:
-                candidate = m_inn.group(1)
-                # Only accept this INN if it differs from sender_inn
-                # (sender INN can bleed into the receiver block due to multi-column layout)
-                if candidate != result["sender_inn"]:
-                    inn_val = candidate
-            elif re.search(r"(?:ОсОО|ООО|O'O|MCHJ|SA|SRL|LLC|GMBH|BAHKOM)", ln):
-                clean.append(ln)
-            elif re.match(r"^(?:г\.|г |Тел:|тел:|Адрес)", ln):
-                clean.append(ln)
-        result["receiver"] = " ".join(clean).strip()
-        result["receiver_inn"] = inn_val
-
-    # Fallback for receiver INN: look for the declarant INN (appears as "№ 305284197"
-    # in the "Декларант/представитель" section after the receiver block).
-    # This is a 9-digit number that is NOT the same as sender INN.
-    if not result["receiver_inn"]:
-        decl_inns = re.findall(r"№\s*(\d{8,14})", main_page)
-        # Filter out INNs that match sender INN
-        for inn in decl_inns:
-            if inn != result["sender_inn"] and inn != result["sender_inn"][-len(inn):] if result["sender_inn"] else True:
-                result["receiver_inn"] = inn
-                break
-
-    # Declarant
-    decl_match = re.search(
-        r"(?:14\s+Декларант[^\n]*\n.*?)([^\n]+)\s*\n"
-        r"(?:305\d{6}|`ALLIANCE|Alliance)",
-        main_page, re.DOTALL
-    )
-    if decl_match:
-        result["declarant"] = decl_match.group(1).strip()
-
-    # Transport and incoterms — "ЖД: XXXX / АВТО: XXXX 860"
-    transport_m = re.search(
-        r"(?:ЖД|АВТО|Авиа|Почта)[^\d]*(\d+[A-Z0-9/]+|[^\n]+?)\s+860\s+(\d+)",
-        main_page
-    )
-    if transport_m:
-        result["transport"] = transport_m.group(1).strip()
-    incoterm_m = re.search(r"(EXW|FCA|CIF|FOB|CFR|CPT|DAP|DPU|FAS|DAF)\s*-", main_page)
-    if incoterm_m:
-        result["incoterms"] = incoterm_m.group(1)
-    else:
-        incoterm_m = re.search(r"\b([A-Z]{3})\s*-\s*\S+", main_page)
-        if incoterm_m:
-            result["incoterms"] = incoterm_m.group(1)
-
-    # Currency: line "840 4 829,89 12 019,27 01 840" — first code = currency
-    # Require amounts to have decimal commas to distinguish from procedure codes (e.g. "643 643 ...")
-    curr_m = re.search(r"\b(\d{3})\s+[\d][\d\s]*,\d+\s+[\d][\d\s]*,\d+\s+\d{2}\s+\d{3}", main_page)
-    if curr_m:
-        code = curr_m.group(1)
-        CURRENCY_MAP = {"840": "USD", "978": "EUR", "643": "RUB", "860": "UZS", "156": "CNY"}
-        result["currency"] = CURRENCY_MAP.get(code, code)
-
-    # Weights — lines like "643 4 829,89 12 019,27" or "840 5 914,20 5 280,00"
-    # Format: currency_code  gross_weight  net_weight
-    # (space=thousands separator within each number, comma=decimal separator)
-    # CURRENCY codes that precede weight lines: 840=USD, 978=EUR, 643=RUB, 860=UZS, 156=CNY
-    _N = r"(\d+(?:\s+\d{3})*(?:,\d+)?)"   # number: "12 019,27" or "19" or "0"
-    weight_pattern = rf"\b(840|978|643|860|156)\s+{_N}\s+{_N}\b"
-    weight_matches = re.findall(weight_pattern, main_page)
-    for wm in weight_matches:
-        code, first, second = wm
-        if result["gross_weight"]:
-            break  # take the first (main goods line)
-        first_num  = _parse_number(first)
-        second_num = _parse_number(second)
-        # First number is gross weight, second is net weight (labeled 35=брутто, 36=нетто)
-        if first_num and second_num:
-            try:
-                f, s = float(first_num), float(second_num)
-                if f > 0 and s > 0:
-                    result["gross_weight"] = str(f)
-                    result["net_weight"]   = str(s)
-            except ValueError:
-                pass
-
-    # FOB total: extract from the "840" USD currency line (e.g. "840 4 829,89 12 019,27")
-    # The format is: currency_code(840=USD) FOB_amount exchange_rate
-    _N = r"(\d+(?:\s+\d{3})*(?:,\d+)?)"
-    fob_m = re.search(rf"\b840\s+{_N}\s+{_N}", main_page)
-    if fob_m:
-        result["fob_total"] = _parse_number(fob_m.group(1))
-
-    # Statistical value — looks like "1 965,60" (European format, 1-3 decimal digits)
-    stat_pattern = r"\b(\d+(?:\s+\d{3})*,\d{1,3})\b"
-    stat_matches = re.findall(stat_pattern, main_page)
-    for sm in reversed(stat_matches):
-        try:
-            if float(_parse_number(sm)) > 100:  # filter noise
-                result["stat_value"] = _parse_number_str(sm)
-                break
-        except ValueError:
-            continue
-
-    # Status and approver
-    status_m = re.search(r"Текущий статус декларации:\s*([^\n]+)", main_page)
-    if status_m:
-        result["status"] = status_m.group(1).strip()
-
-    approver_m = re.search(
-        r"Выпуск\s+разрешен\s*:\s*([^,]+),\s*(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}:\d{2})",
-        main_page
-    )
-    if not approver_m:
-        approver_m = re.search(
-            r"Выпуск\s+разрешен\s*:\s*([^\n]+)", main_page
-        )
-        if approver_m:
-            result["approver"] = approver_m.group(1).strip()
-    else:
-        result["approver"] = approver_m.group(1).strip()
-        result["approval_date"] = approver_m.group(2).strip()
-
-    # Duty rate and amount — "10 58 051 751,98 1.00 412 000,00 БН"
-    # format: procedure_code  basis  rate  amount  method
-    _N = r"(\d+(?:\s+\d{3})*(?:,\d+)?)"
-    duty_m = re.search(
-        rf"(\d{{2}})\s+{_N}\s+([\d\.]+)\s+{_N}\s+БН",
-        main_page
-    )
-    if duty_m:
-        result["duty_rate"] = duty_m.group(2).strip()
-        result["duty_amount"] = _parse_number_str(duty_m.group(3))
-
-    # Origin / destination country
-    # Format: "16 Страна происхождения 17 Страна назначения\nРег. № ОТ <country>\n18 Транспортное средство..."
-    # The "Рег. № ОТ <country>" after "17 Страна назначения" = DESTINATION country
-    # The origin country is the loading country — inferred from "FCA - <place>" incoterm
-
-    dest_country = ""
-    dest_m = re.search(
-        r"17\s+Страна\s+назначени[яи]\s*\n?\s*(?:Рег\.\s*№\s*ОТ\s+)([^\n]+)",
-        main_page
-    )
-    if dest_m:
-        raw = dest_m.group(1).strip()
-        # Stop at next field label
-        raw = re.split(r"\s+(?:18\s+|Транспорт|22\s+|Валюта|25\s+|Вид\s+транспорт)", raw)[0]
-        dest_country = raw.rstrip(".,;: ")
-    result["dest_country"] = dest_country
-
-    # Origin country: look for "FCA - <city>" incoterm and map city to country
-    ORIGIN_CITIES = {
-        "Ангрен": "Узбекистан", "Angren": "Узбекистан",
-        "Ташкент": "Узбекистан", "Tashkent": "Узбекистан", "Ташкента": "Узбекистан",
-        "Самарканд": "Узбекистан", "Samarkand": "Узбекистан",
-        "Бухара": "Узбекистан", "Bukhara": "Узбекистан",
-        "Навои": "Узбекистан", "Navoi": "Узбекистан",
-        "Карши": "Узбекистан", "Karshi": "Узбекистан",
-        "Фергана": "Узбекистан", "Fergana": "Узбекистан",
-        "Нукус": "Узбекистан", "Nukus": "Узбекистан",
-        "Гулистан": "Узбекистан", "Gulistan": "Узбекистан",
-        "Екатеринбург": "Российская Федерация", "Екатеринбурга": "Российская Федерация",
-        "Москва": "Российская Федерация", "Москвы": "Российская Федерация",
-        "Тюмень": "Российская Федерация",
-        "Новосибирск": "Российская Федерация",
-        "Казань": "Российская Федерация",
-        "Шанхай": "Китай", "Shanghai": "Китай",
-        "Пекин": "Китай", "Beijing": "Китай",
-        "Стамбул": "Турция", "Istanbul": "Турция",
-        "Анталья": "Турция", "Antalya": "Турция",
-        "Алматы": "Казахстан", "Almaty": "Казахстан",
-        "Нурсултан": "Казахстан", "Астана": "Казахстан",
-        "Минск": "Беларусь", " minsk": "Беларусь",
-        "Киев": "Украина", "Kyiv": "Украина", "Киева": "Украина",
-        "Тбилиси": "Грузия", "Tbilisi": "Грузия",
-        "Баку": "Азербайджан", "Baku": "Азербайджан",
-        "Бишкек": "Кыргызстан", "Bishkek": "Кыргызстан",
-        "Душанбе": "Таджикистан", "Dushanbe": "Таджикистан",
-        "Ашхабад": "Туркменистан", "Ashgabat": "Туркменистан",
-    }
-    origin_country = ""
-    # Try to find FCA incoterm with loading place
-    fca_m = re.search(r"(?:EXW|FCA|CIF|FOB|CFR|CPT|DAP|DPU)\s*-\s*([^\n\d]{2,40}?)(?:\s+\d|$)", main_page, re.I)
-    if fca_m:
-        city = fca_m.group(1).strip()
-        for known_city, country in ORIGIN_CITIES.items():
-            if known_city.lower() in city.lower():
-                origin_country = country
-                break
-    # Fallback: look for loading place "Место погрузки" with city name
-    if not origin_country:
-        load_m = re.search(r"Место\s+погрузки\s*[:.\-]?\s*([^\n]{3,50})", main_page)
-        if load_m:
-            place = load_m.group(1).strip()
-            for known_city, country in ORIGIN_CITIES.items():
-                if known_city.lower() in place.lower():
-                    origin_country = country
-                    break
-    result["origin_country"] = origin_country
-
-    # ── Product extraction ──────────────────────────────────────
-    # CCD text is structured as a two-column layout where each good has TWO weight lines:
-    #   1. "860 {gross_weight}" — country code 860 = Uzbekistan, value = GROSS WEIGHT (column 35)
-    #   2. "10 00 000 {net_weight}" — procedure code, value = NET WEIGHT (column 38)
-    #
-    # Example from 0001_ccd.pdf:
-    #   Line: "860 5 914,20"           ← gross weight for item 1
-    #   Line: "10 00 000 5 280,00"    ← net weight for item 1
-    #   Line: "860 3 881,84"           ← gross weight for item 2
-    #   Line: "10 00 000 3 737,12"    ← net weight for item 2
-    #
-    # Also, FOB amounts (invoiced values) are on lines starting with the item number:
-    #   Line: "055 1 368,58 1"        ← invoice total for item 1 (unit price × qty in m2)
-
-    all_pages = [main_page] + add_pages
-    products: list[dict] = []
-
-    # First pass: collect all "Товар №X" summary sections for description lookup
-    item_descriptions: dict[int, str] = {}
-    for page_text in all_pages:
-        for m in re.finditer(
-            r"Товар\s+№\s*(\d+)\s*\n(.*?)(?=\nТовар\s+№|\nДОБАВОЧНЫЙ\s+ЛИСТ|\Z)",
-            page_text, re.DOTALL
-        ):
-            item_num = int(m.group(1))
-            raw_desc = m.group(2)
-            desc_m = re.search(r"(?:1\.\s*)?Сведени[ея]\s+о\s+товаре\s*:\s*([^\n]+)", raw_desc)
-            if desc_m:
-                # Clean quantity suffix like " - 285,12 м2"
-                desc = re.sub(r"\s*-\s*[\d\s,]+\s*м2\s*$", "", desc_m.group(1)).strip()
-                item_descriptions[item_num] = desc
-
-    # Second pass: scan ALL pages for product data using line-by-line analysis
-    # We process each page's lines sequentially, detecting item numbers and their data
-    _N = r"(\d+(?:\s+\d{3})*(?:,\d+)?"   # European number: "5 914,20" or "5280,00"
-
-    for page_text in all_pages:
-        lines = page_text.splitlines()
-
-        # Find all HS code lines with item numbers
-        # Pattern: "{item_num} № {hs_code}" or "{description_text} {item_num} № {hs_code}"
-        # We search for "{digit} № {10-digit-hs-code}"
-        for i, ln in enumerate(lines):
-            ln_stripped = ln.strip()
-            m_item = re.search(r"\b(\d+)\s+№\s+(\d{10})\b", ln_stripped)
-            if not m_item:
-                continue
-            item_num = int(m_item.group(1))
-
-            # Skip if this item already processed (duplicate across pages)
-            already_done = any(p["item_num"] == item_num for p in products)
-            if already_done:
-                continue
-
-            hs_code = m_item.group(2)
-
-            # ── Find gross weight (860 line) ────────────────────────────
-            # Look ahead from this line for a line starting with "860" (with optional leading content)
-            gross_w = ""
-            net_w = ""
-            qty = ""
-
-            # Search in chunk after the HS line
-            chunk_start = page_text.find(f"{item_num} № {hs_code}")
-            if chunk_start < 0:
-                continue
-            chunk = page_text[chunk_start:chunk_start + 800]
-
-            # Find gross weight: "860 {number}" — scan lines after HS line
-            # Pattern: a line that CONTAINS "860 {number}" (not necessarily at start)
-            for weight_ln in chunk.splitlines():
-                wt_match = re.search(r"860\s+([\d\s]+,\d+)", weight_ln)
-                if wt_match:
-                    raw_gross = wt_match.group(1).strip()
-                    gross_w = _parse_number(raw_gross)
-                    break
-
-            # Find net weight: "10 00 000 {number}" — procedure code line
-            net_match = re.search(r"10\s+00\s+000\s+([\d\s]+,\d+)", chunk)
-            if net_match:
-                raw_net = net_match.group(1).strip()
-                net_w = _parse_number(raw_net)
-
-            # ── Find quantity from "Товар №X" section ──────────────────
-            section_m = re.search(
-                rf"Товар\s+№\s*{item_num}\s*\n(.*?)(?=\nТовар\s+№|\nДОБАВОЧНЫЙ\s+ЛИСТ|\Z)",
-                page_text, re.DOTALL
-            )
-            product_desc = item_descriptions.get(item_num, "")
-            if section_m:
-                raw_section = section_m.group(1)
-                collapsed = re.sub(r"\s+", " ", raw_section)
-                # Extract description + qty: "1. Сведения о товаре: Desc - 285,12 м2"
-                desc_m2 = re.search(
-                    r"Сведени[ея]\s+о\s+товаре\s*:\s*(.+?)(?:\s*-\s*([\d\s]+)\s*,\s*(\d+)\s*м2)",
-                    collapsed
-                )
-                if desc_m2:
-                    product_desc = desc_m2.group(1).strip()
-                    qty_raw = f"{desc_m2.group(2).strip()},{desc_m2.group(3)}"
-                    qty = _parse_number(qty_raw)
-
-            # Find FOB invoice value (055 line)
-            # Two formats exist in CCD PDFs:
-            #   Format 1: "055 {count} {total} {supp}\n" where total has space thousands sep (e.g. "1 368,58")
-            #   Format 2: "055 {total} {supp}\n" where total has no leading count (e.g. "838,20")
-            line_total = ""
-            unit_price = ""
-            m1 = re.search(r"055\s+(\d)\s+(\d[\d\s]*,\d{2})\s+(\d)\n", chunk)
-            if m1:
-                raw_fob = m1.group(2).replace(" ", "")
-                line_total = raw_fob.replace(",", ".")
-            else:
-                m2 = re.search(r"055\s+([\d]+,[\d]+)\s+(\d)\n", chunk)
-                if m2:
-                    raw_fob = m2.group(1).replace(" ", "")
-                    line_total = raw_fob.replace(",", ".")
-
-            # Unit price: FOB line total / quantity (m2)
-            if line_total:
-                try:
-                    qty_val = float(qty) if qty else 0
-                    if qty_val > 0:
-                        unit_price = f"{float(line_total) / qty_val:.2f}"
-                except (ValueError, ZeroDivisionError):
-                    pass
-
-            # ── Build product record ──────────────────────────────────
-            products.append({
-                "item_num":     item_num,
-                "hs_code":      hs_code,
-                "product_desc": product_desc,
-                "gross_weight": gross_w,
-                "net_weight":   net_w,
-                "quantity_m2":  qty,
-                "unit_price":   unit_price,
-                "line_total":   line_total,
-            })
-
-    # ── Header-level totals (sum of all products) ──────────────────────
-    total_gross = sum(float(p["gross_weight"]) for p in products if p["gross_weight"])
-    total_net   = sum(float(p["net_weight"])   for p in products if p["net_weight"])
-    if products:
-        result["gross_weight"] = f"{total_gross:.2f}"
-        result["net_weight"]   = f"{total_net:.2f}"
-
-    result["products"] = products
-    return result
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # PARSE INVOICES
 # ─────────────────────────────────────────────────────────────────────────────
 
 def parse_invoices_and_write(excel_path: Path, files_dir: Path):
     """
-    For every Invoice PDF (column F) and CCD PDF (column E), parse them and write
-    extracted fields to new sheets in the workbook:
+    For every Invoice PDF (column F), parse it and write extracted fields to
+    new sheets in the workbook:
       - InvoiceData: one row per invoice product line
-      - CCDData:    one row per CCD product line (with declaration header fields)
-
-    Reads Contract Number / Contract Date / Date and Time from columns K/M.
 
     Also writes key fields back into Sheet1 columns N onwards:
       N  Invoice Amount (USD)
-      O  CCD Status
-      P  Invoice Date
-      Q  HS Code Summary
-      R  Total Weight (kg)
-      S  Gross Weight (kg)
-      T  Sender
-      U  Sender Inn
-      V  Receiver
-      W  Receiver Inn
-      X  Origin Country
-      Y  Dest Country
-      Z  Gross Weight (CCD)
+      O  Invoice Date
+      P  HS Code Summary
+      Q  Total Weight (kg)
+      R  Net Weight (kg)
+      S  Shipper
+      T  Consignee
+      U  Vehicle
 
     And adds an Invoice Amount (USD) summary block at the top of InvoiceData.
     """
@@ -1370,19 +894,13 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
     # Pre-build header row for the new Sheet1 columns (will write after parsing)
     sheet1_new_headers = {
         "N": "Invoice Amount (USD)",
-        "O": "CCD Status",
-        "P": "Invoice Date",
-        "Q": "HS Code Summary",
-        "R": "Total Weight (kg)",
-        "S": "Net Weight (kg)",
-        "T": "Sender",
-        "U": "Sender Inn",
-        "V": "Receiver",
-        "W": "Receiver Inn",
-        "X": "Origin Country",
-        "Y": "Dest Country",
-        "Z": "Gross Weight (CCD)",
-        "AA": "Vehicle",
+        "O": "Invoice Date",
+        "P": "HS Code Summary",
+        "Q": "Total Weight (kg)",
+        "R": "Net Weight (kg)",
+        "S": "Shipper",
+        "T": "Consignee",
+        "U": "Vehicle",
     }
 
     # Style helpers (re-use InvoiceData header style)
@@ -1404,9 +922,8 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
     # Per-row result dict keyed by excel_row_num (used to fill Sheet1)
     sheet1_row_data: dict[int, dict] = {}
 
-    # ── Parse all invoices + CCDs ─────────────────────────────────
+    # ── Parse all invoices ─────────────────────────────────────────
     invoice_data: list[dict] = []
-    ccd_data: list[dict] = []
     skipped = 0
 
     for row in ws_main.iter_rows(min_row=2):
@@ -1523,145 +1040,25 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
                     "datetime_val":  datetime_val,
                 })
 
-        # ── Parse CCD ──────────────────────────────────────────────
-        ccd_cell = None
-        for cell in row:
-            if cell.column_letter == "E":
-                ccd_cell = cell
-                break
-        if ccd_cell:
-            ccd_raw = str(ccd_cell.value or "").strip()
-            if ccd_raw and ccd_raw != "nan":
-                ccd_file = _resolve_file_from_cell(ccd_raw, files_dir)
-                if ccd_file and ccd_file.exists():
-                    print(f"  Parsing CCD row {excel_row_num}: {ccd_file.name}")
-                    try:
-                        ccd_fields = parse_ccd(ccd_file)
-                    except Exception as exc:
-                        print(f"  WARNING: Failed to parse CCD {ccd_file.name}: {exc}")
-                        ccd_fields = {}
-                    # Merge CCD fields into sheet1_row_data
-                    existing = sheet1_row_data.get(excel_row_num, {})
-                    sheet1_row_data[excel_row_num] = {
-                        **existing,
-                        "ccd_status":     ccd_fields.get("status", ""),
-                        "invoice_date":    existing.get("invoice_date", ""),
-                        "hs_summary":      existing.get("hs_summary", ""),
-                        "total_weight_kg": existing.get("total_weight_kg", ""),
-                        "gross_weight_kg": existing.get("gross_weight_kg", ""),
-                        "net_weight_kg":   existing.get("net_weight_kg", ""),
-                        "shipper":         existing.get("shipper", ""),
-                        "consignee":       existing.get("consignee", ""),
-                        "sender":          ccd_fields.get("sender", ""),
-                        "sender_inn":      ccd_fields.get("sender_inn", ""),
-                        "receiver":        ccd_fields.get("receiver", ""),
-                        "receiver_inn":    ccd_fields.get("receiver_inn", ""),
-                        "origin_country":  ccd_fields.get("origin_country", ""),
-                        "dest_country":    ccd_fields.get("dest_country", ""),
-                        "gross_weight_ccd": ccd_fields.get("gross_weight", ""),
-                        "net_weight_kg":    ccd_fields.get("net_weight", ""),
-                    }
-                    # Add CCD header + one row per product
-                    ccd_header = {
-                        "excel_row":    excel_row_num,
-                        "filename":     ccd_file.name,
-                        "decl_number":  ccd_fields.get("decl_number", ""),
-                        "decl_datetime": ccd_fields.get("decl_datetime", ""),
-                        "sender":       ccd_fields.get("sender", ""),
-                        "sender_inn":   ccd_fields.get("sender_inn", ""),
-                        "receiver":     ccd_fields.get("receiver", ""),
-                        "receiver_inn": ccd_fields.get("receiver_inn", ""),
-                        "declarant":    ccd_fields.get("declarant", ""),
-                        "origin_country": ccd_fields.get("origin_country", ""),
-                        "dest_country": ccd_fields.get("dest_country", ""),
-                        "transport":    ccd_fields.get("transport", ""),
-                        "incoterms":    ccd_fields.get("incoterms", ""),
-                        "currency":     ccd_fields.get("currency", ""),
-                        "fob_total":    ccd_fields.get("fob_total", ""),
-                        "gross_weight": ccd_fields.get("gross_weight", ""),
-                        "net_weight":   ccd_fields.get("net_weight", ""),
-                        "stat_value":   ccd_fields.get("stat_value", ""),
-                        "duty_rate":    ccd_fields.get("duty_rate", ""),
-                        "duty_amount":  ccd_fields.get("duty_amount", ""),
-                        "status":       ccd_fields.get("status", ""),
-                        "approver":     ccd_fields.get("approver", ""),
-                        "approval_date": ccd_fields.get("approval_date", ""),
-                        "item_num":     "",
-                        "hs_code":      "",
-                        "product_desc": "",
-                        "quantity_m2":  "",
-                        "unit_price":   "",
-                        "line_total":   "",
-                        "gross_weight_product": "",
-                        "net_weight_product": "",
-                        "contract_no":   contract_no,
-                        "contract_date":  contract_date,
-                        "datetime_val":  datetime_val,
-                    }
-                    ccd_data.append(ccd_header)
-                    for prod in ccd_fields.get("products", []):
-                        ccd_data.append({
-                            "excel_row":    excel_row_num,
-                            "filename":     ccd_file.name,
-                            "decl_number":  ccd_fields.get("decl_number", ""),
-                            "decl_datetime": ccd_fields.get("decl_datetime", ""),
-                            "sender":       ccd_fields.get("sender", ""),
-                            "sender_inn":   ccd_fields.get("sender_inn", ""),
-                            "receiver":     ccd_fields.get("receiver", ""),
-                            "receiver_inn": ccd_fields.get("receiver_inn", ""),
-                            "declarant":    ccd_fields.get("declarant", ""),
-                            "origin_country": ccd_fields.get("origin_country", ""),
-                            "dest_country": ccd_fields.get("dest_country", ""),
-                            "transport":    ccd_fields.get("transport", ""),
-                            "incoterms":    ccd_fields.get("incoterms", ""),
-                            "currency":     ccd_fields.get("currency", ""),
-                            "fob_total":    ccd_fields.get("fob_total", ""),
-                            "gross_weight": ccd_fields.get("gross_weight", ""),
-                            "net_weight":   ccd_fields.get("net_weight", ""),
-                            "stat_value":   ccd_fields.get("stat_value", ""),
-                            "duty_rate":    ccd_fields.get("duty_rate", ""),
-                            "duty_amount":  ccd_fields.get("duty_amount", ""),
-                            "status":       ccd_fields.get("status", ""),
-                            "approver":     ccd_fields.get("approver", ""),
-                            "approval_date": ccd_fields.get("approval_date", ""),
-                            "item_num":       prod.get("item_num", ""),
-                            "hs_code":        prod.get("hs_code", ""),
-                            "product_desc":   prod.get("product_desc", ""),
-                            "quantity_m2":    prod.get("quantity_m2", ""),
-                            "unit_price":     prod.get("unit_price", ""),
-                            "line_total":     prod.get("line_total", ""),
-                            "gross_weight_product": prod.get("gross_weight", ""),
-                            "net_weight_product":  prod.get("net_weight", ""),
-                            "contract_no":    contract_no,
-                            "contract_date":   contract_date,
-                            "datetime_val":   datetime_val,
-                        })
-
         if len(invoice_data) % 50 == 0:
             print(f"  Parsed {len(invoice_data)} rows...")
 
     print(f"  {skipped} invoices not found on disk")
 
     # ── Write all new columns into Sheet1 ───────────────────────────────
-    print("  Writing extended fields into Sheet1 columns N–Z...")
+    print("  Writing extended fields into Sheet1 columns N–Y...")
     from openpyxl.utils import column_index_from_string as _col_idx
 
     # Column map: letter → field key in sheet1_row_data
     col_field_map = [
         ("N",  "total_amount_usd"),
-        ("O",  "ccd_status"),
-        ("P",  "invoice_date"),
-        ("Q",  "hs_summary"),
-        ("R",  "total_weight_kg"),
-        ("S",  "net_weight_kg"),
-        ("T",  "shipper"),
-        ("U",  "sender_inn"),
-        ("V",  "receiver"),
-        ("W",  "receiver_inn"),
-        ("X",  "origin_country"),
-        ("Y",  "dest_country"),
-        ("Z",  "gross_weight_ccd"),
-        ("AA", "vehicle"),
+        ("O",  "invoice_date"),
+        ("P",  "hs_summary"),
+        ("Q",  "total_weight_kg"),
+        ("R",  "net_weight_kg"),
+        ("S",  "shipper"),
+        ("T",  "consignee"),
+        ("U",  "vehicle"),
     ]
 
     for row in ws_main.iter_rows(min_row=2):
@@ -1676,19 +1073,16 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
             c.border    = border
             c.alignment = Alignment(vertical="center", wrap_text=True)
             # Numeric right-aligned columns
-            if col_letter in ("N", "R", "S", "Z") and val:
+            if col_letter in ("N", "Q", "R") and val:
                 c.font = Font(bold=True, color="1F3864", size=10)
                 c.alignment = Alignment(horizontal="right", vertical="center")
-            elif col_letter == "O" and val:
-                c.font = Font(bold=True, color="1F7A00", size=10)
     ws_main.freeze_panes = "A2"
 
     # Auto-size Sheet1 new columns
     col_widths = {
-        "N":  22, "O":  28, "P":  14, "Q":  20,
-        "R":  18, "S":  18, "T":  35, "U":  16,
-        "V":  35, "W":  16, "X":  20, "Y":  20, "Z":  18,
-        "AA": 20,
+        "N":  22, "O":  14, "P":  20,
+        "Q":  18, "R":  18, "S":  35,
+        "T":  35, "U":  20,
     }
     for cl, width in col_widths.items():
         ws_main.column_dimensions[cl].width = width
@@ -1909,85 +1303,9 @@ def parse_invoices_and_write(excel_path: Path, files_dir: Path):
                 pass
         ws.column_dimensions[col_letter].width = min(max_len + 4, 50)
 
-    # ── Write CCDData sheet ─────────────────────────────────────────
-    if ccd_data:
-        print("  Writing CCDData sheet...")
-        if "CCDData" in wb.sheetnames:
-            del wb["CCDData"]
-        ws_ccd = wb.create_sheet("CCDData")
-
-        ccd_key_fields = [
-            "excel_row", "filename",
-            "decl_number", "decl_datetime",
-            "sender", "sender_inn",
-            "receiver", "receiver_inn",
-            "declarant",
-            "origin_country", "dest_country",
-            "transport", "incoterms", "currency",
-            "fob_total", "gross_weight", "net_weight",
-            "stat_value", "duty_rate", "duty_amount",
-            "status", "approver", "approval_date",
-            "item_num", "hs_code", "product_desc",
-            "quantity_m2", "unit_price", "line_total",
-            "gross_weight_product", "net_weight_product",
-            "contract_no", "contract_date", "datetime_val",
-        ]
-
-        # Title row
-        ws_ccd.merge_cells(f"A1:{get_column_letter(len(ccd_key_fields))}1")
-        ws_ccd["A1"] = "📋  CCD (CUSTOMS DECLARATION) DATA"
-        ws_ccd["A1"].fill = PatternFill(start_color="1F3864", end_color="1F3864", fill_type="solid")
-        ws_ccd["A1"].font = Font(bold=True, color="FFFFFF", size=12)
-        ws_ccd["A1"].alignment = Alignment(horizontal="center", vertical="center")
-        ws_ccd.row_dimensions[1].height = 26
-
-        # Header row
-        hdr_fill_ccd = PatternFill(start_color="2E4057", end_color="2E4057", fill_type="solid")
-        hdr_font_ccd = Font(bold=True, color="FFFFFF", size=10)
-        for c_idx, field in enumerate(ccd_key_fields, start=1):
-            cell = ws_ccd.cell(row=2, column=c_idx, value=field.replace("_", " ").title())
-            cell.fill = hdr_fill_ccd
-            cell.font = hdr_font_ccd
-            cell.border = thin_b
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        ws_ccd.row_dimensions[2].height = 28
-
-        # Data rows
-        for r_idx, record in enumerate(ccd_data, start=3):
-            row_fill = PatternFill(start_color="EEF2F8", end_color="EEF2F8", fill_type="solid") if r_idx % 2 == 0 else PatternFill(fill_type=None)
-            for c_idx, field in enumerate(ccd_key_fields, start=1):
-                val = record.get(field, "")
-                cell = ws_ccd.cell(row=r_idx, column=c_idx, value=val)
-                cell.fill = row_fill
-                cell.border = thin_b
-                cell.alignment = Alignment(vertical="center", wrap_text=True)
-                # Bold + right-align numeric fields
-                if c_idx in (15, 16, 17, 18, 19, 20, 28, 29, 30):  # fob, weights, stat, duty, qty, price, total
-                    cell.font = Font(bold=True, color="1F3864")
-                    cell.alignment = Alignment(horizontal="right", vertical="center")
-            ws_ccd.row_dimensions[r_idx].height = 18
-
-        # Auto-width
-        for col in ws_ccd.columns:
-            max_len = 0
-            col_letter = get_column_letter(col[0].column)
-            for cell in col:
-                try:
-                    max_len = max(max_len, len(str(cell.value or "")))
-                except Exception:
-                    pass
-            ws_ccd.column_dimensions[col_letter].width = min(max_len + 4, 50)
-
-        ccd_decl_count = len(set(r["excel_row"] for r in ccd_data))
-        print(f"  CCDData: {len(ccd_data)} rows from {ccd_decl_count} declarations")
-    else:
-        print("  No CCD files found to parse.")
-
     wb.save(excel_path)
-    print(f"\n[parse] {len(invoice_data)} invoice rows, {len(ccd_data)} CCD rows — skipped: {skipped}")
+    print(f"\n[parse] {len(invoice_data)} invoice rows — skipped: {skipped}")
     print(f"        'InvoiceData' sheet  →  {excel_path}")
-    if ccd_data:
-        print(f"        'CCDData' sheet    →  {excel_path}")
     return len(invoice_data)
 
 
